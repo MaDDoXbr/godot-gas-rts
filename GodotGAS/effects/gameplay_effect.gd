@@ -50,7 +50,8 @@ enum InstigatorStackingPolicy {
 ## The maximum number of stacks this effect can accumulate. 0 means infinite.
 @export var max_stacks: int = 0
 ## Effects to apply to the target when the stack limit is reached and a new stack is attempted.
-@export var overflow_effects: Array[GameplayEffect] = []
+# Avoid a self-referential typed default retaining this script at shutdown in 4.8.
+@export_custom(PROPERTY_HINT_ARRAY_TYPE, "24/17:GameplayEffect") var overflow_effects: Array[Resource] = []
 ## If true, hitting the stack cap and attempting to add another stack will completely purge this effect.
 @export var clear_stack_on_overflow: bool = false
 

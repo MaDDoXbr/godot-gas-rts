@@ -9,6 +9,8 @@
 @icon("res://addons/GodotGAS/icons/godot_gas_asc.svg")
 class_name AbilitySystemComponent extends Node
 
+signal duration_refreshed(effect: ActiveGameplayEffect)
+
 const SHARED_ATTRIBUTE_GROUP: StringName = &"GodotGAS.SharedAttributeASCs"
 
 ## Fired the moment a tag's count goes from 0 to 1.
@@ -154,6 +156,20 @@ func _ready() -> void:
 		add_child(debugger)
 
 
+func execute_period(active_effect: ActiveGameplayEffect) -> void:
+	# 1. Trigger Periodic Cues
+	for cue_tag in active_effect.spec.effect_def.periodic_cue_tags:
+		execute_cue(cue_tag, {"target": get_parent()})
+
+	# 2. Broadcast Periodic Events (Wakes up passives!)
+	_trigger_effect_events(active_effect.spec)
+
+	# 3. Re-Evaluate and Apply the math natively
+	# Doing this per tick allows DoTs to dynamically update if attacker stats change!
+	_evaluate_spec(active_effect.spec)
+	_commit_spec_math(active_effect.spec)
+
+
 func _process(delta: float) -> void:
 	for i in range(_active_effects.size() - 1, -1, -1):
 		var active_effect = _active_effects[i]
@@ -165,18 +181,8 @@ func _process(delta: float) -> void:
 				
 				# Skip tick outputs if suppressed, but continue tracking tick interval
 				if not active_effect.is_suppressed:
-					# 1. Trigger Periodic Cues
-					for cue_tag in active_effect.spec.effect_def.periodic_cue_tags:
-						execute_cue(cue_tag, {"target": get_parent()})
-					
-					# 2. Broadcast Periodic Events (Wakes up passives!)
-					_trigger_effect_events(active_effect.spec)
-						
-					# 3. Re-Evaluate and Apply the math natively
-					# Doing this per tick allows DoTs to dynamically update if attacker stats change!
-					_evaluate_spec(active_effect.spec)
-					_commit_spec_math(active_effect.spec)
-				
+					execute_period(active_effect)
+
 				# Reset the clock for the next tick
 				active_effect.time_until_next_tick += active_effect.spec.period
 		
@@ -301,11 +307,16 @@ func execute_cue(tag: StringName, payload: Dictionary = {}) -> void:
 	_execute_local_cue(tag, payload)
 
 
+func _cue_manager() -> Node:
+	return get_node_or_null("/root/GameplayCueManager") if is_inside_tree() else null
+
+
 ## Physically executes the cue locally.
 func _execute_local_cue(tag: StringName, payload: Dictionary = {}) -> void:
 	# We pass get_parent() as the target.
 	# This ensures the visual cue attaches to the Character/Enemy, not the ASC node itself.
-	GameplayCueManager.execute_cue(tag, get_parent(), payload)
+	if _cue_manager():
+		_cue_manager().execute_cue(tag, get_parent(), payload)
 #endregion
 
 
@@ -614,7 +625,7 @@ func _recalculate_attribute(attribute_name: String, spec: GameplayEffectSpec = n
 	var aggregate := _aggregate_attribute_value(attribute_name, attr.get_working_base())
 	var final_value := attribute_set.pre_attribute_change(attribute_name, aggregate)
 	attr._set_current_value_internal(final_value)
-	if not is_equal_approx(old_value, final_value):
+	if not is_zero_approx(old_value - final_value):
 		attribute_changed.emit(attribute_name, old_value, final_value, spec)
 		attribute_set.post_attribute_change(self, attribute_name, old_value, final_value)
 	return final_value - old_value
@@ -738,7 +749,7 @@ func _apply_effect_spec(spec: GameplayEffectSpec) -> ActiveGameplayEffect:
 					if effect.max_stacks > 0 and active_effect.stack_count >= effect.max_stacks:
 						# OVERFLOW
 						var source_asc = self
-						if spec.context and spec.context.instigator:
+						if spec.context and is_instance_valid(spec.context.instigator):
 							var instigator_asc = spec.context.instigator as AbilitySystemComponent
 							if not instigator_asc:
 								instigator_asc = spec.context.instigator.get_node_or_null("AbilitySystemComponent")
@@ -750,7 +761,7 @@ func _apply_effect_spec(spec: GameplayEffectSpec) -> ActiveGameplayEffect:
 							remove_active_effect(active_effect)
 								
 						for overflow_effect in effect.overflow_effects:
-							if overflow_effect:
+							if overflow_effect is GameplayEffect:
 								apply_gameplay_effect(overflow_effect, source_asc, spec.level)
 								
 						if effect.clear_stack_on_overflow:
@@ -769,6 +780,7 @@ func _apply_effect_spec(spec: GameplayEffectSpec) -> ActiveGameplayEffect:
 					# We found it! Reset its clock back to full based on the dynamically altered Spec!
 					if effect.policy == GameplayEffect.DurationPolicy.DURATION:
 						active_effect.time_remaining = spec.duration
+						duration_refreshed.emit(active_effect)
 					elif effect.policy == GameplayEffect.DurationPolicy.TURN_BASED:
 						active_effect.spec.remaining_turns = spec.remaining_turns
 					
@@ -778,7 +790,7 @@ func _apply_effect_spec(spec: GameplayEffectSpec) -> ActiveGameplayEffect:
 							execute_cue(cue_tag, {"target": get_parent()})
 						
 						var source_asc = null
-						if spec.context and spec.context.instigator:
+						if spec.context and is_instance_valid(spec.context.instigator):
 							source_asc = spec.context.instigator as AbilitySystemComponent
 							if not source_asc:
 								source_asc = spec.context.instigator.get_node_or_null("AbilitySystemComponent")
@@ -799,7 +811,7 @@ func _apply_effect_spec(spec: GameplayEffectSpec) -> ActiveGameplayEffect:
 	
 	# 6. Notify the Defender's UI that an effect was fully processed
 	var source_asc = null
-	if spec.context and spec.context.instigator:
+	if spec.context and is_instance_valid(spec.context.instigator):
 		source_asc = spec.context.instigator as AbilitySystemComponent
 		if not source_asc:
 			source_asc = spec.context.instigator.get_node_or_null("AbilitySystemComponent")
@@ -849,10 +861,11 @@ func _execute_active_spec(spec: GameplayEffectSpec) -> ActiveGameplayEffect:
 			
 	# Persistent cues are spawned regardless of suppression so they are tracked, but we pause them if suppressed
 	for cue_tag in effect.persistent_cue_tags:
-		var spawned_cue = GameplayCueManager.add_persistent_cue(cue_tag, get_parent(), {"target": get_parent()})
+		if not _cue_manager(): break
+		var spawned_cue = _cue_manager().add_persistent_cue(cue_tag, get_parent(), {"target": get_parent()})
 		if spawned_cue:
 			if active_effect.is_suppressed:
-				GameplayCueManager.set_cue_state(spawned_cue, false)
+				_cue_manager().set_cue_state(spawned_cue, false)
 			active_effect.active_cues.append(spawned_cue)
 
 	_active_effects.append(active_effect)
@@ -886,7 +899,7 @@ func remove_active_effect(active_effect: ActiveGameplayEffect, _skip_array_erase
 			
 	# Cleanup persistent cues
 	for cue in active_effect.active_cues:
-		GameplayCueManager.remove_persistent_cue(cue)
+		if _cue_manager(): _cue_manager().remove_persistent_cue(cue)
 	active_effect.active_cues.clear()
 
 	# Trigger Removal Cues
@@ -956,7 +969,7 @@ func _suppress_effect(active_effect: ActiveGameplayEffect) -> void:
 		remove_tag(tag)
 		
 	for cue in active_effect.active_cues:
-		GameplayCueManager.set_cue_state(cue, false)
+		if _cue_manager(): _cue_manager().set_cue_state(cue, false)
 
 
 ## Restores a previously suppressed active effect's modifiers and granted tags.
@@ -968,7 +981,7 @@ func _unsuppress_effect(active_effect: ActiveGameplayEffect) -> void:
 		add_tag(tag)
 		
 	for cue in active_effect.active_cues:
-		GameplayCueManager.set_cue_state(cue, true)
+		if _cue_manager(): _cue_manager().set_cue_state(cue, true)
 #endregion
 
 
@@ -1013,7 +1026,7 @@ func _evaluate_spec(spec: GameplayEffectSpec) -> void:
 				var source_asc: AbilitySystemComponent = self
 				
 				if mod.attribute_source == GameplayEffectModifier.AttributeSource.SOURCE:
-					if spec.context and spec.context.instigator:
+					if spec.context and is_instance_valid(spec.context.instigator):
 						source_asc = spec.context.instigator as AbilitySystemComponent
 						if not source_asc:
 							source_asc = spec.context.instigator.get_node_or_null("AbilitySystemComponent")
