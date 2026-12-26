@@ -21,11 +21,37 @@ var stack_specs: Array[GameplayEffectSpec] = []
 ## Format: { "attribute_name": amount_changed }
 var applied_deltas: Dictionary = {}
 
-## The remaining duration of the effect.
-var time_remaining: float = 0.0
+# Detached effects share only the clock, never a reference back to the scheduler.
+class FixedClock:
+	var tick := 0
+	var step: float
+
+# Inline deadlines avoid a separate allocation per timed effect.
+var _clock: FixedClock
+var _actor: Node
+var _sequence: int
+var _period := 0
+var _pulse := -1
+var _expiry := -1
+var _due := -1
+var _duration := 0.0
+
+## The remaining duration of the effect. The ASC writes the new duration
+## immediately before emitting duration_refreshed, including dynamic specs.
+var time_remaining: float:
+	get:
+		if _clock and _expiry >= 0:
+			return (_expiry - _clock.tick) * _clock.step
+		return _duration
+	set(value):
+		_duration = value
 
 ## The internal clock tracking the time until the next periodic tick.
-var time_until_next_tick: float = 0.0
+var time_until_next_tick: float = 0.0:
+	get:
+		if _clock and _period > 0:
+			return (_pulse - _clock.tick) * _clock.step
+		return time_until_next_tick
 
 ## Indicates if the effect is currently suspended by an ongoing tag query.
 var is_suppressed: bool = false
@@ -35,6 +61,15 @@ var stack_count: int = 1
 
 ## Holds references to any looping visual/audio cues tied to this effect's lifecycle.
 var active_cues: Array[GameplayCueNotify] = []
+
+
+# Freeze both values for callers holding a removed effect.
+func _detach_timer() -> void:
+	_duration = time_remaining
+	var next := time_until_next_tick
+	_clock = null
+	_actor = null
+	time_until_next_tick = next
 
 
 #region Initialization

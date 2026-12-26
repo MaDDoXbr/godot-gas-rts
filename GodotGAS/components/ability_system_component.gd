@@ -166,8 +166,9 @@ func execute_period(active_effect: ActiveGameplayEffect) -> void:
 
 	# 3. Re-Evaluate and Apply the math natively
 	# Doing this per tick allows DoTs to dynamically update if attacker stats change!
-	_evaluate_spec(active_effect.spec)
-	_commit_spec_math(active_effect.spec)
+	# No callbacks between preview and commit: reuse this pulse's targets only.
+	var targets := _evaluate_spec(active_effect.spec)
+	_commit_spec_math(active_effect.spec, targets)
 
 
 func _process(delta: float) -> void:
@@ -559,7 +560,19 @@ func _affected_attributes(spec: GameplayEffectSpec) -> Array[String]:
 	return names
 
 
+# Periodic stacks change the working base, never the ongoing aggregate.
+func _only_periodic(active: ActiveGameplayEffect) -> bool:
+	for stack_spec in active.stack_specs:
+		if stack_spec.period <= 0.0:
+			return false
+	return true
+
+
 func _aggregate_attribute_value(attribute_name: String, base_value: float, extra_spec: GameplayEffectSpec = null) -> float:
+	# Avoid building owner and spec arrays for the common lone pulse or last expiry.
+	if extra_spec == null and not (share_attributes and is_inside_tree()):
+		if _active_effects.is_empty() or (_active_effects.size() == 1 and _only_periodic(_active_effects[0])):
+			return base_value
 	var addition := 0.0
 	var percent_addition := 0.0
 	var multiplication := 1.0
@@ -892,7 +905,8 @@ func remove_active_effect(active_effect: ActiveGameplayEffect, _skip_array_erase
 	if active_effect == null or not _active_effects.has(active_effect):
 		return
 	_active_effects.erase(active_effect)
-	_recalculate_effect(active_effect, active_effect.spec)
+	if not _only_periodic(active_effect):
+		_recalculate_effect(active_effect, active_effect.spec)
 	if not active_effect.is_suppressed:
 		for tag in active_effect.get_effect_def().granted_tags:
 			remove_tag(tag)
@@ -988,9 +1002,9 @@ func _unsuppress_effect(active_effect: ActiveGameplayEffect) -> void:
 #region Math & Modifiers
 
 ## Evaluate executions and capture modifier magnitudes once for this application.
-func _evaluate_spec(spec: GameplayEffectSpec) -> void:
+func _evaluate_spec(spec: GameplayEffectSpec) -> Dictionary:
 	if not spec or not spec.effect_def:
-		return
+		return {}
 	spec.execution_deltas.clear()
 	spec.evaluated_modifiers.clear()
 	spec.calculated_deltas.clear()
@@ -1055,11 +1069,13 @@ func _evaluate_spec(spec: GameplayEffectSpec) -> void:
 			if attr != null:
 				var target_base: float = base_targets[attr_name]
 				spec.calculated_deltas[attr_name] = _aggregate_attribute_value(attr_name, target_base) - attr.current_value
+		return base_targets
 	else:
 		for attr_name in _affected_attributes(spec):
 			var attr := get_attribute(attr_name)
 			if attr != null:
 				spec.calculated_deltas[attr_name] = _aggregate_attribute_value(attr_name, attr.get_working_base(), spec) - attr.current_value
+	return {}
 
 
 func _calculate_base_targets(spec: GameplayEffectSpec) -> Dictionary:
@@ -1092,11 +1108,12 @@ func _calculate_base_targets(spec: GameplayEffectSpec) -> Dictionary:
 
 
 ## Commit instant or periodic math to the working base (runtime_delta), then reaggregate.
-func _commit_spec_math(spec: GameplayEffectSpec) -> Dictionary:
+func _commit_spec_math(spec: GameplayEffectSpec, base_targets: Dictionary = {}) -> Dictionary:
 	var final_clamped_deltas: Dictionary = {}
 	if not spec:
 		return final_clamped_deltas
-	var base_targets := _calculate_base_targets(spec)
+	if base_targets.is_empty():
+		base_targets = _calculate_base_targets(spec)
 	for attr_name in base_targets:
 		var attr := get_attribute(attr_name)
 		var old_value: float = attr.current_value
